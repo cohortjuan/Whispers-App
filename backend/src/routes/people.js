@@ -1,9 +1,10 @@
 import { Router } from 'express';
 import fs from 'fs';
+import { saveUpload, discardStaged, removeFile, isOwnUploadedFile, openReadStream } from '../lib/storage.js';
 import path from 'path';
 import archiver from 'archiver';
 import { pool, queryOrNotFound } from '../db/pool.js';
-import { UPLOAD_DIR, photoUpload, isRealImage } from '../middleware/upload.js';
+import { photoUpload, isRealImage } from '../middleware/upload.js';
 // how long a trashed person stays recoverable before jobs/purge.js hard-deletes
 // them for good -- also used by GET /trash's purge_at and POST /:id/restore's
 // window check below. Shared with the purge job and auth.js's account-restore
@@ -54,16 +55,12 @@ function validatePersonBody(body, { partial = false } = {}) {
 }
 
 // A photo_url we generated ourselves is just a bare filename (see
-// photoUpload's storage config) -- never touch disk for anything that looks
-// like a URL someone typed in instead, that's not our file to delete.
-function isOwnUploadedFile(value) {
-  return Boolean(value) && !/^https?:\/\//i.test(value);
-}
-
+// photoUpload's storage config) -- removeFile/isOwnUploadedFile in
+// lib/storage.js never touch anything that looks like a URL someone typed
+// in instead, that's not our file to delete.
 function deleteUploadedPhoto(filename) {
   if (!isOwnUploadedFile(filename)) return;
-  const absolutePath = path.join(UPLOAD_DIR, path.basename(filename));
-  fs.unlink(absolutePath, () => {});
+  removeFile(filename);
 }
 
 // Runs after multer has already written the file to disk -- multer's own
@@ -75,7 +72,7 @@ function verifyRealImage(req, res) {
   if (!req.file) return true;
   const buffer = fs.readFileSync(req.file.path);
   if (!isRealImage(buffer)) {
-    fs.unlink(req.file.path, () => {});
+    discardStaged(req.file);
     res.status(400).json({ error: 'that file is not a valid JPEG, PNG, or WebP image' });
     return false;
   }
@@ -158,12 +155,13 @@ peopleRouter.get('/:id', async (req, res, next) => {
 // POST /api/people - add a new family member.
 // multipart form: optional file field "photo", plus the usual text fields.
 peopleRouter.post('/', photoUpload.single('photo'), async (req, res, next) => {
+  let stored = false;
   try {
     if (!verifyRealImage(req, res)) return;
 
     const { errors, values } = validatePersonBody(req.body);
     if (errors.length) {
-      if (req.file) fs.unlink(req.file.path, () => {});
+      discardStaged(req.file);
       return res.status(400).json({ error: errors.join(', ') });
     }
 
@@ -174,7 +172,7 @@ peopleRouter.post('/', photoUpload.single('photo'), async (req, res, next) => {
       [req.user.family.id]
     );
     if (countResult.rows[0].count >= MAX_PEOPLE) {
-      if (req.file) fs.unlink(req.file.path, () => {});
+      discardStaged(req.file);
       return res.status(403).json({
         error: `this family tree is at its ${MAX_PEOPLE}-person limit on the free plan. higher limits are coming with paid plans.`,
       });
@@ -185,6 +183,11 @@ peopleRouter.post('/', photoUpload.single('photo'), async (req, res, next) => {
     // somehow arrived on the same request, the file is the more deliberate
     // action (someone chose and confirmed a specific file).
     const finalPhotoUrl = req.file ? req.file.filename : photo_url || null;
+
+    if (req.file) {
+      await saveUpload(req.file);
+      stored = true;
+    }
 
     const result = await pool.query(
       `INSERT INTO people (family_id, first_name, last_name, suffix, nickname, birth_date, death_date, bio, photo_url)
@@ -204,7 +207,8 @@ peopleRouter.post('/', photoUpload.single('photo'), async (req, res, next) => {
     );
     res.status(201).json(result.rows[0]);
   } catch (err) {
-    if (req.file) fs.unlink(req.file.path, () => {});
+    if (stored) removeFile(req.file.filename);
+    else discardStaged(req.file);
     next(err);
   }
 });
@@ -213,13 +217,14 @@ peopleRouter.post('/', photoUpload.single('photo'), async (req, res, next) => {
 // builds the SET clause from whatever was actually sent instead of a
 // select-then-merge-then-update-everything round trip
 peopleRouter.put('/:id', photoUpload.single('photo'), async (req, res, next) => {
+  let stored = false;
   try {
     if (!verifyRealImage(req, res)) return;
 
     const { id } = req.params;
     const { errors, values } = validatePersonBody(req.body, { partial: true });
     if (errors.length) {
-      if (req.file) fs.unlink(req.file.path, () => {});
+      discardStaged(req.file);
       return res.status(400).json({ error: errors.join(', ') });
     }
 
@@ -251,6 +256,11 @@ peopleRouter.put('/:id', photoUpload.single('photo'), async (req, res, next) => 
 
     params.push(id, req.user.family.id);
 
+    if (req.file) {
+      await saveUpload(req.file);
+      stored = true;
+    }
+
     // can't edit a trashed person -- restore them first (POST /:id/restore)
     const person = await queryOrNotFound(
       res,
@@ -259,7 +269,8 @@ peopleRouter.put('/:id', photoUpload.single('photo'), async (req, res, next) => 
       `person ${id} not found`
     );
     if (!person) {
-      if (req.file) fs.unlink(req.file.path, () => {});
+      if (stored) removeFile(req.file.filename);
+      else discardStaged(req.file);
       return;
     }
 
@@ -269,7 +280,8 @@ peopleRouter.put('/:id', photoUpload.single('photo'), async (req, res, next) => 
 
     res.json(person);
   } catch (err) {
-    if (req.file) fs.unlink(req.file.path, () => {});
+    if (stored) removeFile(req.file.filename);
+    else discardStaged(req.file);
     next(err);
   }
 });
@@ -342,10 +354,7 @@ peopleRouter.delete('/:id/permanent', async (req, res, next) => {
     if (!deleted) return;
 
     // best effort file cleanup, don't block the response on it
-    for (const row of clipsResult.rows) {
-      const absolutePath = path.join(UPLOAD_DIR, path.basename(row.file_path));
-      fs.unlink(absolutePath, () => {});
-    }
+    for (const row of clipsResult.rows) removeFile(row.file_path);
     deleteUploadedPhoto(deleted.photo_url);
 
     res.status(204).send();
@@ -404,13 +413,26 @@ peopleRouter.get('/:id/export', async (req, res, next) => {
     archive.pipe(res);
 
     const manifestLines = [`clips for ${person.first_name} ${person.last_name}`, ''];
-    clipsResult.rows.forEach((clip, i) => {
+    // one file at a time: each clip is a download from storage, and opening
+    // them all at once would hold a connection per clip open for the whole
+    // export. Waiting for archiver's 'entry' event means the previous one
+    // has been fully written into the zip before the next is fetched.
+    for (const [i, clip] of clipsResult.rows.entries()) {
       const ext = path.extname(clip.file_path) || '';
       const safeTitle = (clip.title || 'clip').replace(/[^a-z0-9-_ ]+/gi, '_');
       const entryName = `${i + 1}-${safeTitle}${ext}`;
-      archive.file(path.join(UPLOAD_DIR, path.basename(clip.file_path)), { name: entryName });
+      const stream = await openReadStream(clip.file_path);
+      if (!stream) {
+        // one clip's file is missing -- skip it rather than failing the
+        // whole export over one bad file
+        manifestLines.push(`${entryName} -- ${clip.title} (file missing, not included)`);
+        continue;
+      }
+      const written = new Promise((resolve) => archive.once('entry', resolve));
+      archive.append(stream, { name: entryName });
+      await written;
       manifestLines.push(`${entryName} -- ${clip.title}${clip.recorded_date ? ` (recorded ${clip.recorded_date})` : ''}`);
-    });
+    }
     archive.append(manifestLines.join('\n'), { name: 'manifest.txt' });
 
     archive.finalize();

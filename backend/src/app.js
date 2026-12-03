@@ -1,7 +1,6 @@
 import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
-import path from "path";
 import dotenv from "dotenv";
 
 import { peopleRouter } from "./routes/people.js";
@@ -12,7 +11,7 @@ import { errorHandler, notFound } from "./middleware/errorHandler.js";
 import { requireAuth } from "./middleware/requireAuth.js";
 import { requireFileAccess } from "./middleware/requireFileAccess.js";
 import { csrfProtection } from "./middleware/csrf.js";
-import { UPLOAD_DIR } from "./middleware/upload.js";
+import { serveUpload } from "./lib/storage.js";
 
 dotenv.config();
 
@@ -52,15 +51,16 @@ app.use(
 app.use(express.json());
 app.use(cookieParser());
 
-// serves the actual audio/video files, express.static handles range requests
-// on its own so scrubbing through an audio clip in the browser just works.
+// serves the actual audio/video files. serveUpload (lib/storage.js) streams
+// them from the private Supabase bucket, or from local disk in dev, and passes
+// Range requests through so scrubbing through an audio clip still just works.
 // requireAuth closes the "logged in at all" gap a bare /api login wouldn't
 // otherwise cover here; requireFileAccess closes the next one -- being
 // logged in only proves who you are, not that this particular file belongs
-// to your family, so it checks that before express.static ever serves the
+// to your family, so it checks that before serveUpload ever sends the
 // bytes. Same two-layer scoping as every /api/people, /api/clips, and
 // /api/relationships route.
-app.use("/uploads", requireAuth, requireFileAccess, express.static(UPLOAD_DIR));
+app.use("/uploads", requireAuth, requireFileAccess, serveUpload);
 
 app.get("/api/health", (req, res) => {
   res.json({ status: "ok", time: new Date().toISOString() });

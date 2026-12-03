@@ -1,7 +1,5 @@
-import fs from 'fs';
-import path from 'path';
 import { pool } from '../db/pool.js';
-import { UPLOAD_DIR } from '../middleware/upload.js';
+import { removeFile } from '../lib/storage.js';
 import { TRASH_RETENTION_DAYS } from '../lib/retention.js';
 
 
@@ -9,8 +7,8 @@ import { TRASH_RETENTION_DAYS } from '../lib/retention.js';
 // photo_url can still be a plain external link someone typed in (predates
 // upload support), never touch disk for that
 function unlinkIfOwnFile(filename) {
-  if (!filename || /^https?:\/\//i.test(filename)) return;
-  fs.unlink(path.join(UPLOAD_DIR, path.basename(filename)), () => {});
+  // removeFile skips external links itself, and handles both disk and bucket
+  removeFile(filename);
 }
 
 // hard-deletes anyone trashed 30+ days ago (routes/people.js's DELETE /:id),
@@ -71,7 +69,7 @@ export async function purgeTrashedClips() {
 // that family by an admin re-pointing a login at it.
 //
 // The cost of that choice is real and worth knowing: orphaned uploads stay
-// on the Render disk forever and it only grows. If that ever needs
+// in storage forever and it only grows. If that ever needs
 // reclaiming, do it as a reviewed manual cleanup with a backup taken
 // first -- not on a timer.
 export async function purgeDeletedUsers() {

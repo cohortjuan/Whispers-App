@@ -1,8 +1,7 @@
 import { Router } from 'express';
-import fs from 'fs';
-import path from 'path';
 import { pool, queryOrNotFound } from '../db/pool.js';
-import { upload, UPLOAD_DIR } from '../middleware/upload.js';
+import { upload } from '../middleware/upload.js';
+import { saveUpload, discardStaged, removeFile } from '../lib/storage.js';
 import { TRASH_RETENTION_DAYS } from '../lib/retention.js';
 
 export const clipsRouter = Router();
@@ -78,8 +77,10 @@ clipsRouter.get('/:id', async (req, res, next) => {
 });
 
 // POST /api/clips - multipart form: file + person_id, title, description, recorded_date, media_type
-// multer already saved the file to disk by the time this handler runs, we just record it
+// multer has staged the file by the time this handler runs. It's only moved
+// into permanent storage once every check passes, right before the row is written
 clipsRouter.post('/', upload.single('file'), async (req, res, next) => {
+  let stored = false;
   try {
     const { person_id, title, description, recorded_date, media_type } = req.body;
 
@@ -87,11 +88,11 @@ clipsRouter.post('/', upload.single('file'), async (req, res, next) => {
       return res.status(400).json({ error: 'an audio or video file is required (field name: file)' });
     }
     if (!person_id || !title || !title.trim()) {
-      fs.unlink(req.file.path, () => {});
+      discardStaged(req.file);
       return res.status(400).json({ error: 'person_id and title are required' });
     }
     if (media_type !== undefined && media_type !== 'audio' && media_type !== 'video') {
-      fs.unlink(req.file.path, () => {});
+      discardStaged(req.file);
       return res.status(400).json({ error: "media_type must be 'audio' or 'video'" });
     }
 
@@ -100,9 +101,12 @@ clipsRouter.post('/', upload.single('file'), async (req, res, next) => {
       req.user.family.id,
     ]);
     if (personCheck.rows.length === 0) {
-      fs.unlink(req.file.path, () => {});
+      discardStaged(req.file);
       return res.status(404).json({ error: `person ${person_id} not found` });
     }
+
+    await saveUpload(req.file);
+    stored = true;
 
     const result = await pool.query(
       `INSERT INTO clips
@@ -123,8 +127,10 @@ clipsRouter.post('/', upload.single('file'), async (req, res, next) => {
     );
     res.status(201).json(result.rows[0]);
   } catch (err) {
-    // clean up the uploaded file if we blew up after it was already saved
-    if (req.file) fs.unlink(req.file.path, () => {});
+    // clean up the uploaded file if we blew up after it was already saved --
+    // out of permanent storage if it got that far, else just the staged copy
+    if (stored) removeFile(req.file.filename);
+    else discardStaged(req.file);
     next(err);
   }
 });
@@ -246,8 +252,7 @@ clipsRouter.delete('/:id/permanent', async (req, res, next) => {
     );
     if (!deleted) return;
 
-    const absolutePath = path.join(UPLOAD_DIR, path.basename(deleted.file_path));
-    fs.unlink(absolutePath, () => {});
+    removeFile(deleted.file_path);
 
     res.status(204).send();
   } catch (err) {

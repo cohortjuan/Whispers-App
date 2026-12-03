@@ -1,5 +1,6 @@
 import { app } from './app.js';
-import { testConnection, ensureSchema, cleanupExpiredSessions } from './db/pool.js';
+import { testConnection, ensureSchema, cleanupExpiredSessions, pool } from './db/pool.js';
+import { ensureBucket, migrateLegacyUploads, usingSupabase } from './lib/storage.js';
 import { purgeTrashedPeople, purgeTrashedClips, purgeDeletedUsers } from './jobs/purge.js';
 
 const PORT = process.env.PORT || 5000;
@@ -14,10 +15,26 @@ const PURGE_INTERVAL_MS = 24 * 60 * 60 * 1000; // once a day
 // debug than random "relation does not exist" errors on the first request
 testConnection()
   .then(() => ensureSchema())
+  .then(() => ensureBucket())
   .then(() => {
     app.listen(PORT, () => {
       console.log(`whispers app api running on http://localhost:${PORT}`);
+      console.log(`file storage: ${usingSupabase ? 'supabase bucket' : 'local disk'}`);
     });
+
+    // copies anything still on the old Render disk into the bucket, in the
+    // background so it never delays startup (see lib/storage.js). Uses each
+    // clip's recorded mime_type so video .webm files aren't stored as audio.
+    if (usingSupabase && process.env.UPLOAD_DIR_PATH) {
+      pool
+        .query('SELECT file_path, mime_type FROM clips')
+        .then((result) => {
+          const mimeByFilename = {};
+          for (const row of result.rows) mimeByFilename[row.file_path] = row.mime_type;
+          return migrateLegacyUploads(mimeByFilename);
+        })
+        .catch((err) => console.error('legacy upload migration failed:', err.message));
+    }
 
     // sweeps out expired sessions instead of letting them pile up forever
     // (see cleanupExpiredSessions' own comment in db/pool.js). errors here
@@ -37,7 +54,7 @@ testConnection()
     }, PURGE_INTERVAL_MS);
   })
   .catch((err) => {
-    console.error('could not connect to postgres, is it running? check your DATABASE_URL in .env');
+    console.error('startup failed. check DATABASE_URL (and SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY if set) in .env');
     console.error(err.message);
     process.exit(1);
   });
