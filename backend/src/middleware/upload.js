@@ -1,23 +1,16 @@
 import multer from 'multer';
 import path from 'path';
-import fs from 'fs';
 import crypto from 'crypto';
-import { fileURLToPath } from 'url';
+import { STAGING_DIR, usingSupabase } from '../lib/storage.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-// UPLOAD_DIR_PATH lets production point this at a mounted persistent disk
-// (e.g. Render's disks feature) instead of the backend's own source
-// checkout, which gets wiped on every redeploy since it's ephemeral there.
-// Local dev has no such disk, so it just falls back to backend/uploads.
-export const UPLOAD_DIR = process.env.UPLOAD_DIR_PATH || path.join(__dirname, '..', '..', 'uploads');
-
-// make sure the uploads folder actually exists before multer tries to write to it
-if (!fs.existsSync(UPLOAD_DIR)) {
-  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-}
+// multer writes incoming files to STAGING_DIR: the real upload folder in
+// local-disk mode, or a temp folder in Supabase mode that lib/storage.js's
+// saveUpload() pushes to the bucket from. UPLOAD_DIR is re-exported for
+// anything that still imports it from here.
+export { UPLOAD_DIR } from '../lib/storage.js';
 
 const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, UPLOAD_DIR),
+  destination: (req, file, cb) => cb(null, STAGING_DIR),
   // random filename so people can't guess urls to someone else's clip
   filename: (req, file, cb) => {
     const uniqueSuffix = crypto.randomBytes(16).toString('hex');
@@ -45,7 +38,9 @@ function fileFilter(req, file, cb) {
   }
 }
 
-const maxUploadMb = Number(process.env.MAX_UPLOAD_MB) || 100;
+// Supabase Storage's free plan caps a single file at 50MB, so that's the
+// default there -- anything bigger would just fail after the upload.
+const maxUploadMb = Number(process.env.MAX_UPLOAD_MB) || (usingSupabase ? 50 : 100);
 
 export const upload = multer({
   storage,
@@ -91,7 +86,7 @@ export function isRealImage(buffer) {
 }
 
 const photoStorage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, UPLOAD_DIR),
+  destination: (req, file, cb) => cb(null, STAGING_DIR),
   filename: (req, file, cb) => {
     const uniqueSuffix = crypto.randomBytes(16).toString('hex');
     const ext = path.extname(file.originalname) || '';

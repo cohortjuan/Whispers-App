@@ -4,7 +4,7 @@ Save the voices of the people you love. Audio and video clips of family members,
 
 The name comes from "whispers of the ancestors": keeping someone's voice around keeps a little more of them around too.
 
-**🔴 Live demo: [whispers-app.vercel.app](https://whispers-app.vercel.app)** — React + Vite on Vercel, Node/Express on Render with a persistent disk, Postgres on Neon.
+**🔴 Live demo: [whispers-app.vercel.app](https://whispers-app.vercel.app)** — React + Vite on Vercel, Node/Express on Render (free tier), Postgres on Neon, media in a private Supabase Storage bucket.
 
 ## ✨ Features
 
@@ -36,7 +36,7 @@ React 18 + Vite · Node + Express · PostgreSQL via `pg` · `multer` for uploads
 
 `users` are login accounts, deliberately separate from `people` — a login answers "who is this and which family are they in," not "which person on the tree are they." `sessions` are opaque and revocable. `invites` are single-use and expiring.
 
-Media lives on disk, not in the database; Postgres stores the filename and metadata, and every file request is checked against the requester's family before it's served.
+Media lives in object storage (a private Supabase Storage bucket in production, local disk in dev), not in the database; Postgres stores the filename and metadata, and every file request is checked against the requester's family before it's served.
 
 ## ⚙️ Setup
 
@@ -95,4 +95,3 @@ frontend/src/
 - **Photo galleries** — upload a picture, tag everyone in it, and show each person a gallery of every photo they appear in (needs a `photos` table plus a `photo_tags` join table)
 - **Invite management** — see which codes you've issued, whether they've been used, and revoke one before it's redeemed
 - **Roles within a family** — an owner who can remove members, versus an ordinary member who can't
-- **Object storage** — moving uploads to S3/R2 would drop the persistent-disk dependency entirely
